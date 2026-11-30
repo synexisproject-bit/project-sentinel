@@ -7,9 +7,10 @@
 # tables, and ingest jobs that have silently stopped running.
 #
 # Usage:
-#   bash sentinel_audit.sh                       # audits both projects
+#   bash sentinel_audit.sh                       # audits all three projects
 #   bash sentinel_audit.sh synexis-project-sentinel
 #   bash sentinel_audit.sh synexis-sfo
+#   AUDIT_LABEL=block2_M4_open bash sentinel_audit.sh   # names the log
 #
 # Optional: export BILLING_EXPORT_TABLE=project.dataset.table to include
 # month-to-date cost. Configure the export at
@@ -37,8 +38,37 @@
 #               breakdown so GEONET archive storage is visible as its
 #               own line. Billing export table compiled in as a default.
 #               Stopped discarding stderr on query failure.
+#
+#   2026-11-30  v1.2.
+#               gcloud prompts disabled inside the script, so a run no
+#               longer hangs on an invisible prompt at synexis-foremark.
+#               Every run writes its own timestamped log to audits/ next
+#               to this script. Set AUDIT_LABEL to name the run, for
+#               example AUDIT_LABEL=block2_M4_open.
+#               Projects without the Compute Engine API are reported as
+#               "API not enabled" instead of "(unable to list)".
+#               Cloud Run services that keep minimum instances running,
+#               which bill continuously, are named individually.
+#               Artifact Registry location is read from the JSON resource
+#               name; repositories whose location still cannot be read
+#               are reported as one finding per project instead of one
+#               per repository.
 
 set -uo pipefail
+
+# v1.2: never wait on an interactive gcloud prompt.
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+
+# v1.2: every run logs itself. The log sits in audits/ beside this
+# script, named by label and UTC start time, and receives everything the
+# terminal shows.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AUDIT_LABEL="${AUDIT_LABEL:-run}"
+AUDIT_LABEL="$(printf '%s' "$AUDIT_LABEL" | tr -c 'A-Za-z0-9_.-' '_')"
+LOG_DIR="$SCRIPT_DIR/audits"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/audit_${AUDIT_LABEL}_$(date -u +%Y%m%dT%H%M%SZ).log"
+exec > >(tee -a "$LOG_FILE") 2>&1
 
 EXPECTED_LOCATION="us-central1"
 SCHEDULER_REGIONS=(us-central1 us-east1 us-east4)
@@ -87,6 +117,17 @@ for P in "${PROJECTS[@]}"; do
 
   head1 "PROJECT: $P"
 
+  # v1.2: a project without the Compute Engine API has no VMs or disks
+  # to check. Saying "(unable to list)" there reads like a failure.
+  COMPUTE_ON=$(gcloud services list --enabled --project="$P" \
+    --filter="config.name=compute.googleapis.com" \
+    --format="value(config.name)" 2>/dev/null)
+
+  if [ -z "$COMPUTE_ON" ]; then
+    head2 "Compute VMs and persistent disks"
+    echo "  Compute Engine API not enabled in this project; no VMs or disks to check."
+  else
+
   # ---------------------------------------------------------------
   head2 "Compute VMs (idle cost risk)"
   gcloud compute instances list --project="$P" \
@@ -117,6 +158,8 @@ for P in "${PROJECTS[@]}"; do
     --filter="-users:*" --format="value(name)" 2>/dev/null | wc -l)
   [ "$ORPHANS" -gt 0 ] && note "$P: $ORPHANS orphaned disk(s) with no attached instance"
 
+  fi  # end Compute Engine API check
+
   # ---------------------------------------------------------------
   head2 "Cloud SQL instances"
   gcloud sql instances list --project="$P" 2>/dev/null || echo "  (none)"
@@ -134,6 +177,30 @@ for P in "${PROJECTS[@]}"; do
     | lower | grep -v "^${EXPECTED_LOCATION}$" | grep -c . || true)
   [ "${OFF_REGION_SVC:-0}" -gt 0 ] && \
     note "$P: $OFF_REGION_SVC Cloud Run service(s) outside $EXPECTED_LOCATION"
+
+  # v1.2: a service with minimum instances above zero bills whether or
+  # not it receives traffic. The billing export showed this charge with
+  # no way to tell which service caused it. Both the revision-level and
+  # the service-level annotation are read.
+  head2 "Cloud Run services keeping minimum instances (bill continuously)"
+  MIN_FOUND=0
+  while IFS='|' read -r SNAME SLOC SMIN_REV SMIN_SVC; do
+    [ -z "${SNAME:-}" ] && continue
+    SMIN="${SMIN_REV:-}"
+    [ -z "$SMIN" ] && SMIN="${SMIN_SVC:-}"
+    case "$SMIN" in ''|*[!0-9]*) continue ;; esac
+    if [ "$SMIN" -gt 0 ]; then
+      MIN_FOUND=$((MIN_FOUND + 1))
+      echo "  $SNAME ($SLOC): min instances = $SMIN"
+    fi
+  done < <(gcloud run services list --project="$P" \
+      --format="value[separator='|'](metadata.name,metadata.labels['cloud.googleapis.com/location'],spec.template.metadata.annotations['autoscaling.knative.dev/minScale'],metadata.annotations['run.googleapis.com/minScale'])" \
+      2>/dev/null)
+  if [ "$MIN_FOUND" -eq 0 ]; then
+    echo "  (none)"
+  else
+    note "$P: $MIN_FOUND Cloud Run service(s) keep minimum instances running and bill continuously; see list above"
+  fi
 
   # ---------------------------------------------------------------
   head2 "Cloud Run jobs (all regions)"
@@ -266,6 +333,7 @@ except Exception:
   # location is parsed from path segment 4.
   head2 "Artifact Registry"
   AR_FOUND=0
+  AR_UNDET=0
   # The previous version took the location from path segment 4 of the
   # resource name. This gcloud version returns the bare repository id in
   # `name`, and `cut -d/ -f4` on a string with no slash returns the whole
@@ -282,9 +350,23 @@ except Exception:
   # disappears, shifting every later field left. sizeBytes is empty for
   # several repositories here, which would silently move the location
   # into the size column and lose it.
-  AR_RAW=$(gcloud artifacts repositories list --project="$P" \
-      --format="value[separator='|'](name,format,sizeBytes,location)" \
-      2>/dev/null)
+  # v1.2: the JSON output carries the full resource name, from which
+  # the location is read. The value() formats remain as fallbacks.
+  AR_RAW=$(gcloud artifacts repositories list --project="$P" --format=json \
+      2>/dev/null | python3 -c "import sys,json,re
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    d=[]
+for r in d:
+    n=r.get('name','')
+    m=re.search(r'/locations/([^/]+)/',n)
+    print('|'.join([n, str(r.get('format','')), str(r.get('sizeBytes','') or ''), m.group(1) if m else '']))" 2>/dev/null)
+  if [ -z "$AR_RAW" ]; then
+    AR_RAW=$(gcloud artifacts repositories list --project="$P" \
+        --format="value[separator='|'](name,format,sizeBytes,location)" \
+        2>/dev/null)
+  fi
   if [ -z "$AR_RAW" ]; then
     AR_RAW=$(gcloud artifacts repositories list --project="$P" \
         --format="value[separator='|'](name,format,sizeBytes)" 2>/dev/null)
@@ -307,7 +389,7 @@ except Exception:
     esac
     if [ -z "$ARLOC" ]; then
       printf '  %-34s %-8s %8s MB  [location undetermined]\n' "$ARREPO" "$ARFMT" "$ARMB"
-      note "$P: Artifact Registry repo $ARREPO location could not be read from this gcloud version; NOT treated as off-region"
+      AR_UNDET=$((AR_UNDET + 1))
     elif [ "$ARLOC" != "$EXPECTED_LOCATION" ]; then
       printf '  %-34s %-8s %8s MB  [%s]  <-- OFF-REGION\n' "$ARREPO" "$ARFMT" "$ARMB" "$ARLOC"
       note "$P: Artifact Registry repo $ARREPO is in $ARLOC (${ARMB} MB), expected $EXPECTED_LOCATION"
@@ -316,6 +398,8 @@ except Exception:
     fi
   done <<< "$AR_RAW"
   [ "$AR_FOUND" -eq 0 ] && echo "  (none)"
+  [ "$AR_UNDET" -gt 0 ] && \
+    note "$P: $AR_UNDET Artifact Registry repo(s) with location undetermined by this gcloud version; NOT treated as off-region"
 
   # ---------------------------------------------------------------
   head2 "Critical BigQuery tables"
@@ -452,3 +536,4 @@ else
 fi
 
 printf '\n=== END AUDIT %s ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+printf 'Log written to: %s\n' "$LOG_FILE"
