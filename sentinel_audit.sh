@@ -53,6 +53,22 @@
 #               name; repositories whose location still cannot be read
 #               are reported as one finding per project instead of one
 #               per repository.
+#
+#   2026-11-30  v1.3.
+#               v1.2 read minimum instances from each service's current
+#               settings and reported none, while billing showed a
+#               continuous Min Instance charge. The cause was an old
+#               revision of fusion-orchestrator carrying the tag mvp-fix:
+#               a tagged revision keeps its minimum instances running at
+#               zero traffic, and neither the service settings nor the
+#               latest revision show it. Two checks now close the gap.
+#               Every tagged revision is listed with its traffic share and
+#               minimum instances, and a tagged revision with minimum
+#               instances above zero is a finding. Independently, the
+#               billing export is queried for Min Instance charges by
+#               resource over the last 3 days, which catches the charge
+#               however it is configured. Billing lags by about a day, so
+#               a charge stopped today still appears for up to 3 days.
 
 set -uo pipefail
 
@@ -201,6 +217,44 @@ for P in "${PROJECTS[@]}"; do
   else
     note "$P: $MIN_FOUND Cloud Run service(s) keep minimum instances running and bill continuously; see list above"
   fi
+
+  # v1.3: tagged revisions. A tag gives a revision its own URL, and Cloud
+  # Run keeps that revision's minimum instances running even at 0 percent
+  # traffic. This is how fusion-orchestrator billed for 14 months.
+  head2 "Cloud Run tagged revisions (a tag keeps a revision's minimum instances running)"
+  TAG_FOUND=0
+  while IFS=$'\t' read -r SNAME SLOC; do
+    [ -z "${SNAME:-}" ] && continue
+    [ -z "${SLOC:-}" ] && continue
+    TRAFFIC=$(gcloud run services describe "$SNAME" --region="$SLOC" --project="$P" \
+        --format=json 2>/dev/null | python3 -c "import sys,json
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    d={}
+for t in ((d.get('status') or {}).get('traffic') or []):
+    if t.get('tag'):
+        print('|'.join([str(t.get('tag','')), str(t.get('revisionName','') or ''), str(t.get('percent',0) or 0)]))" 2>/dev/null)
+    [ -z "$TRAFFIC" ] && continue
+    while IFS='|' read -r TTAG TREV TPCT; do
+      [ -z "${TTAG:-}" ] && continue
+      TAG_FOUND=$((TAG_FOUND + 1))
+      if [ -z "${TREV:-}" ]; then
+        echo "  $SNAME ($SLOC): tag '$TTAG' -> latest revision, traffic ${TPCT}%"
+        continue
+      fi
+      TMIN=$(gcloud run revisions describe "$TREV" --region="$SLOC" --project="$P" \
+          --format="value(metadata.annotations['autoscaling.knative.dev/minScale'])" 2>/dev/null)
+      case "${TMIN:-}" in ''|*[!0-9]*) TMIN=0 ;; esac
+      echo "  $SNAME ($SLOC): tag '$TTAG' -> $TREV, traffic ${TPCT}%, min instances $TMIN"
+      if [ "$TMIN" -gt 0 ]; then
+        note "$P: service $SNAME tag '$TTAG' keeps revision $TREV running (min instances $TMIN, traffic ${TPCT}%); this bills continuously"
+      fi
+    done <<< "$TRAFFIC"
+  done < <(gcloud run services list --project="$P" \
+      --format="value(metadata.name,metadata.labels['cloud.googleapis.com/location'])" \
+      2>/dev/null)
+  [ "$TAG_FOUND" -eq 0 ] && echo "  (none)"
 
   # ---------------------------------------------------------------
   head2 "Cloud Run jobs (all regions)"
@@ -513,6 +567,42 @@ if [ -n "$BILLING_EXPORT_TABLE" ]; then
     echo "  All SKUs, month to date, for reconciliation against the "\
          "project table above:"
     echo "$RECON_OUT" | sed 's/^/  /'
+  fi
+
+  # v1.3: minimum-instance charges by resource, read from billing. This
+  # does not depend on where or how the setting is configured.
+  echo ""
+  head2 "Minimum-instance charges by resource, last 3 days (billing lags about a day)"
+  MIN_SQL="
+    SELECT
+      project.id AS project,
+      resource.name AS resource,
+      location.region AS region,
+      ROUND(SUM(cost), 3) AS gross_usd
+    FROM \`${BILLING_EXPORT_TABLE}\`
+    WHERE sku.description LIKE 'Services Min Instance%'
+      AND DATE(usage_start_time) >= DATE_SUB(CURRENT_DATE(), INTERVAL 3 DAY)
+    GROUP BY project, resource, region
+    HAVING SUM(cost) > 0
+    ORDER BY project, resource
+  "
+  if MIN_OUT=$(bq query --nouse_legacy_sql --format=csv "$MIN_SQL" 2>&1); then
+    MIN_ROWS=$(echo "$MIN_OUT" | tail -n +2 | grep -c . || true)
+    if [ "${MIN_ROWS:-0}" -eq 0 ]; then
+      echo "  (none)"
+    else
+      echo "$MIN_OUT" | tail -n +2 | while IFS=',' read -r MP MR MREG MG; do
+        echo "  $MP / $MR ($MREG): \$$MG gross"
+      done
+      while IFS=',' read -r MP MR MREG MG; do
+        [ -z "${MR:-}" ] && continue
+        note "$MP: billing shows Min Instance charges for $MR ($MREG), \$$MG gross over the last 3 days"
+      done < <(echo "$MIN_OUT" | tail -n +2)
+    fi
+  else
+    echo "  Min-instance billing query failed:"
+    echo "$MIN_OUT" | sed 's/^/    /'
+    note "min-instance billing query failed; continuous charges not verified this run"
   fi
 
   echo ""
